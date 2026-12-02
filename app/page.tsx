@@ -1,8 +1,10 @@
 'use client';
 
 import {
+  Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   FileText,
   FolderUp,
   Menu,
@@ -142,6 +144,7 @@ export default function Home() {
   const [diagnostics, setDiagnostics] = useState<DiagnosticsResult | null>(null);
   const [settings, setSettings] = useState<ChatSettings>(DEFAULT_SETTINGS);
   const [expandedSources, setExpandedSources] = useState<Set<number>>(new Set());
+  const [copiedBrief, setCopiedBrief] = useState<number | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   // The latest lists, for code that reads them after an await or from a callback made
@@ -302,6 +305,50 @@ export default function Home() {
       ]);
     } finally {
       setIsLoading(false);
+    }
+  };
+
+  // A case brief of one document: the backend searches only that document, and the brief
+  // arrives as a message, so the Sources Used panel works the same as for an answer.
+  const generateBrief = async (documentId: string) => {
+    if (isLoading) return;
+    const name = documents.find((d) => d.id === documentId)?.filename.split('/').pop() ?? 'document';
+    setMessages((prev) => [...prev, { role: 'user', content: `Generate a case brief: ${name}` }]);
+    setIsLoading(true);
+    setError(null);
+    try {
+      const res = await fetch('/api/backend/brief', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ document_id: documentId, settings }),
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.detail || 'Failed to generate the case brief');
+      }
+      const data: ChatResponse = await res.json();
+      setMessages((prev) => [
+        ...prev,
+        { role: 'assistant', content: data.answer, sources: data.sources, brief: true },
+      ]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'An error occurred');
+      setMessages((prev) => [
+        ...prev,
+        { role: 'assistant', content: 'Sorry, I could not generate that brief. Please try again.' },
+      ]);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const copyBrief = async (index: number, markdown: string) => {
+    try {
+      await navigator.clipboard.writeText(markdown);
+      setCopiedBrief(index);
+      setTimeout(() => setCopiedBrief((current) => (current === index ? null : current)), 2000);
+    } catch {
+      setError('Could not copy. Select the brief text and copy it by hand.');
     }
   };
 
@@ -830,6 +877,8 @@ export default function Home() {
               selectedIds={selectedDocIds}
               onSelectionChange={changeSelection}
               onDelete={deleteDocument}
+              onGenerateBrief={(id) => void generateBrief(id)}
+              briefBusy={isLoading}
               folders={folders}
               onFoldersChange={changeFolders}
               onMove={moveDocuments}
@@ -960,6 +1009,15 @@ export default function Home() {
                       >
                         <ReactMarkdown>{msg.content}</ReactMarkdown>
                       </div>
+                      {msg.brief && (
+                        <button
+                          onClick={() => void copyBrief(i, msg.content)}
+                          className="mt-3 flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-columbia-700 bg-columbia-50 border border-columbia-200 rounded hover:bg-columbia-100 transition-colors"
+                        >
+                          {copiedBrief === i ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                          {copiedBrief === i ? 'Copied' : 'Copy as Markdown'}
+                        </button>
+                      )}
                       {msg.sources && msg.sources.length > 0 && (
                         <div className="mt-4 pt-4 border-t border-slate-200">
                           <button

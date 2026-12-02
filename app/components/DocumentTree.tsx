@@ -2,6 +2,7 @@
 
 import {
   Check,
+  ClipboardList,
   ChevronDown,
   ChevronRight,
   FileText,
@@ -37,6 +38,10 @@ interface DocumentTreeProps {
   onSelectionChange: (ids: string[]) => void;
   /** Deletes a document; resolves once that's done. */
   onDelete: (id: string) => Promise<void>;
+  /** Asks for a case brief of one document. */
+  onGenerateBrief: (id: string) => void;
+  /** True while an answer or brief is being written, so only one runs at a time. */
+  briefBusy: boolean;
   /** Empty folders kept in this browser: made with "New folder", or emptied by a move. */
   folders: string[];
   /** Changes that list; `update` gets the latest one, even after an await. */
@@ -176,6 +181,8 @@ export default function DocumentTree({
   selectedIds,
   onSelectionChange,
   onDelete,
+  onGenerateBrief,
+  briefBusy,
   folders,
   onFoldersChange,
   onMove,
@@ -446,6 +453,15 @@ export default function DocumentTree({
               {doc.chunks} chunk{doc.chunks !== 1 ? 's' : ''} • {doc.filename}
             </p>
           </div>
+          <button
+            onClick={() => onGenerateBrief(doc.id)}
+            disabled={busy || briefBusy}
+            className="flex items-center gap-1 px-2 py-1 text-xs font-medium text-columbia-700 bg-columbia-50 border border-columbia-200 rounded hover:bg-columbia-100 disabled:opacity-50 transition-colors flex-shrink-0"
+            title="Generate a case brief of this document"
+          >
+            <ClipboardList className="w-3.5 h-3.5" />
+            Brief
+          </button>
           <button
             onClick={() => void deleteDocument(doc.id)}
             disabled={busy}

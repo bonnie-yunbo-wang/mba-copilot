@@ -5,6 +5,7 @@ export interface Message {
   content: string;
   sources?: Source[];
   weakMatches?: boolean; // No passage reached the minimum relevance: sources are the closest ones
+  brief?: boolean; // A case brief of one document, in Markdown: it gets a "Copy as Markdown" button
 }
 
 export interface Source {
