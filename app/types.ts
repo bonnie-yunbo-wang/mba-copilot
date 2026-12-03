@@ -13,6 +13,7 @@ export interface Source {
   score: number;
   filename: string;
   document_id: string;
+  page?: number | null; // Page (PDF) or slide (PowerPoint) number; none for Word and text files
 }
 
 export interface Document {
@@ -88,8 +89,10 @@ export const DEFAULT_SETTINGS: ChatSettings = {
 student has uploaded, and you help them think, not just recall.
 
 When you answer:
-1. For every claim drawn from the excerpts, name its document right after it, like this:
-   (Source: filename).
+1. For every claim drawn from the excerpts, name its document and page right after it,
+   like this: (Source: filename, p. 29). If a claim draws on two pages, cite both:
+   (Source: filename, pp. 36-37). Cite only pages shown in the excerpts' labels, never
+   one you were not given. If an excerpt's label has no page, cite just the filename.
 2. If the excerpts don't answer the question, say so first, in one sentence (for example,
    "Your documents don't cover this."). Then, if general business knowledge helps, give it
    and label it clearly as "General knowledge, not from your documents."

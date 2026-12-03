@@ -1051,6 +1051,11 @@ export default function Home() {
                                       <span className="font-semibold text-slate-800 text-xs">
                                         {source.filename}
                                       </span>
+                                      {source.page ? (
+                                        <span className="text-xs font-semibold text-slate-600 bg-white border border-slate-300 px-1.5 py-0.5 rounded">
+                                          p. {source.page}
+                                        </span>
+                                      ) : null}
                                     </div>
                                     <span className="text-xs font-bold text-columbia-600 bg-columbia-100 px-2 py-0.5 rounded-full">
                                       {Math.round(source.score * 100)}%

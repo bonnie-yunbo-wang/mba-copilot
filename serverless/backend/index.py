@@ -113,10 +113,10 @@ class Config:
     MOVE_CONCURRENCY = 4
     MOVE_START_INTERVAL = 0.1
 
-    # RAG Settings (token-based)
-    # Larger chunks to keep more context together
-    CHUNK_TOKENS_DOCS = 800
-    CHUNK_OVERLAP_TOKENS_DOCS = 150
+    # RAG Settings (token-based). Passages are cut inside a page or slide, never across
+    # two, and kept small so a question can find the one page that answers it.
+    CHUNK_TOKENS_DOCS = 400
+    CHUNK_OVERLAP_TOKENS_DOCS = 60
 
     # Retrieval: how many candidate passages each question pulls from Pinecone. How many of
     # them the model reads, and the minimum relevance, come with each question from the
@@ -232,19 +232,20 @@ def chunk_by_tokens(
 # =============================================================================
 
 
-def _extract_pdf_text_best_fidelity(content: bytes) -> str:
-    """Extract text from PDF with best fidelity using block coordinates.
+def _extract_pdf_pages(content: bytes) -> list[tuple[int, str]]:
+    """Extract a PDF's text page by page, as ``(page number, text)`` for pages that have text.
+
+    Page numbers count from 1, the way a PDF viewer shows them. Within a page:
 
     - get_text("blocks") -> includes bounding boxes
     - sort blocks by y then x with a small y tolerance to keep lines aligned
-    - preserve page boundaries
     """
     doc = fitz.open(stream=content, filetype="pdf")
     try:
-        pages_out: list[str] = []
+        pages_out: list[tuple[int, str]] = []
         y_tol = 3.0  # points
 
-        for page in doc:
+        for number, page in enumerate(cast("Any", doc), start=1):
             blocks: Any = page.get_text("blocks")
             clean_blocks: list[Any] = []
 
@@ -261,9 +262,9 @@ def _extract_pdf_text_best_fidelity(content: bytes) -> str:
 
             page_text = "\n".join(str(b[4]).rstrip() for b in clean_blocks).strip()
             if page_text:
-                pages_out.append(page_text)
+                pages_out.append((number, page_text))
 
-        return "\n\n".join(pages_out).strip()
+        return pages_out
     finally:
         doc.close()
 
@@ -287,10 +288,10 @@ def _extract_docx_text(content: bytes) -> str:
     return "\n".join(parts).strip()
 
 
-def _extract_pptx_text(content: bytes) -> str:
-    """Extract text from PPTX file."""
+def _extract_pptx_slides(content: bytes) -> list[tuple[int, str]]:
+    """Extract a PPTX's text slide by slide, as ``(slide number, text)`` for slides with text."""
     prs = Presentation(io.BytesIO(content))
-    slides_out: list[str] = []
+    slides_out: list[tuple[int, str]] = []
 
     for si, slide in enumerate(prs.slides, start=1):
         parts: list[str] = [f"--- Slide {si} ---"]
@@ -322,16 +323,40 @@ def _extract_pptx_text(content: bytes) -> str:
         except Exception:
             pass
 
-        slides_out.append("\n".join(parts).strip())
+        if len(parts) > 1:  # a slide with only its marker line has no text
+            slides_out.append((si, "\n".join(parts).strip()))
 
-    return "\n\n".join(s for s in slides_out if s).strip()
+    return slides_out
+
+
+def _extract_pptx_text(content: bytes) -> str:
+    """Extract text from PPTX file, slides separated by a blank line."""
+    return "\n\n".join(text for _, text in _extract_pptx_slides(content) if text).strip()
+
+
+def chunk_pages(pages: Sequence[tuple[int, str]]) -> list[dict[str, Any]]:
+    """Cut each page's text into passages, so that every passage belongs to one page.
+
+    Returns dicts with ``text``, ``chunk_index`` (counting across the whole document) and
+    ``page`` (the page or slide number).
+    """
+    chunks: list[dict[str, Any]] = []
+    for page, text in pages:
+        for piece in chunk_by_tokens(
+            text,
+            chunk_tokens=config.CHUNK_TOKENS_DOCS,
+            overlap_tokens=config.CHUNK_OVERLAP_TOKENS_DOCS,
+        ):
+            chunks.append({"text": piece, "chunk_index": len(chunks), "page": page})
+    return chunks
 
 
 def extract_structured_chunks(file: UploadFile) -> list[dict[str, Any]]:
     """Extract file into structured chunks with metadata.
 
-    Simple token-based chunking for all file types.
-    Returns list of dicts with 'text' and 'chunk_index'.
+    Token-based chunking for all file types. PDFs and slide decks are cut page by page,
+    so each chunk also carries its ``page``; other files have no pages.
+    Returns list of dicts with 'text' and 'chunk_index' (and 'page' where there is one).
     """
     content = file.file.read()
     try:
@@ -344,10 +369,14 @@ def extract_structured_chunks(file: UploadFile) -> list[dict[str, Any]]:
 
     filename = file.filename.lower()
 
-    # Extract text based on file type
+    # PDFs and slide decks keep their page numbers: they're chunked page by page.
     if filename.endswith(".pptx"):
-        text = _extract_pptx_text(content)
-    elif filename.endswith(".csv"):
+        return chunk_pages(_extract_pptx_slides(content))
+    if filename.endswith(".pdf"):
+        return chunk_pages(_extract_pdf_pages(content))
+
+    # Extract text based on file type
+    if filename.endswith(".csv"):
         # For CSV, just treat as plain text for now
         # TODO: Revisit row-based chunking with batching when we have more time
         #
@@ -393,8 +422,6 @@ def extract_structured_chunks(file: UploadFile) -> list[dict[str, Any]]:
         # return [{"text": chunk, "chunk_index": i} for i, chunk in enumerate(chunks)]
 
         text = content.decode("utf-8-sig", errors="replace")
-    elif filename.endswith(".pdf"):
-        text = _extract_pdf_text_best_fidelity(content)
     elif filename.endswith(".docx"):
         text = _extract_docx_text(content)
     elif filename.endswith((".txt", ".md")):
@@ -492,6 +519,13 @@ def store_chunks(chunks: list[dict[str, Any]]) -> None:
         index.upsert(vectors=vectors)
 
 
+def _page_number(value: object) -> int | None:
+    """A stored page number as an int (Pinecone returns numbers as floats), or None."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 1:
+        return int(value)
+    return None
+
+
 def query_similar(
     embedding: list[float],
     top_k: int | None = None,
@@ -525,6 +559,7 @@ def query_similar(
             "text": (m.metadata or {}).get("text", ""),
             "filename": (m.metadata or {}).get("filename", ""),
             "document_id": (m.metadata or {}).get("document_id", ""),
+            "page": _page_number((m.metadata or {}).get("page")),
             "metadata": m.metadata,
         }
         for m in results.matches
@@ -643,8 +678,10 @@ You are a study assistant for MBA students. You answer from the course documents
 student has uploaded, and you help them think, not just recall.
 
 When you answer:
-1. For every claim drawn from the excerpts, name its document right after it, like this:
-   (Source: filename).
+1. For every claim drawn from the excerpts, name its document and page right after it,
+   like this: (Source: filename, p. 29). If a claim draws on two pages, cite both:
+   (Source: filename, pp. 36-37). Cite only pages shown in the excerpts' labels, never
+   one you were not given. If an excerpt's label has no page, cite just the filename.
 2. If the excerpts don't answer the question, say so first, in one sentence (for example,
    "Your documents don't cover this."). Then, if general business knowledge helps, give it
    and label it clearly as "General knowledge, not from your documents."
@@ -686,6 +723,12 @@ def _defused(text: str) -> str:
     return _EXCERPTS_TAG.sub("[excerpts tag]", text)
 
 
+def _page_label(passage: dict[str, Any]) -> str:
+    """The label text for a passage from page 29, or nothing for a file without pages."""
+    page = passage.get("page")
+    return f", p. {page}" if page else ""
+
+
 def build_messages(
     question: str,
     excerpts: list[dict[str, Any]],
@@ -723,7 +766,8 @@ def build_messages(
                 " closest matches, and may not answer the question."
             )
         passages = "\n\n---\n\n".join(
-            f"[Source: {_defused(c['filename'])}]\n{_defused(c['text'])}" for c in excerpts
+            f"[Source: {_defused(c['filename'])}{_page_label(c)}]\n{_defused(c['text'])}"
+            for c in excerpts
         )
         context = f"{note}\n\n<excerpts>\n{passages}\n</excerpts>"
     elif nothing_selected:
@@ -820,6 +864,18 @@ class MoveRequest(BaseModel):
 # =============================================================================
 
 
+def _source(passage: dict[str, Any]) -> dict[str, Any]:
+    """A passage as the app's Sources Used panel gets it (``page`` is None without pages)."""
+    return {
+        "text": passage["text"],
+        "score": passage["score"],
+        "filename": passage["filename"],
+        "document_id": passage["document_id"],
+        "page": passage.get("page"),
+        "metadata": passage.get("metadata", {}),
+    }
+
+
 @app.post("/chat", response_model=ChatResponse)
 async def chat(request: ChatRequest) -> ChatResponse:
     """Chat endpoint - answer questions using RAG retrieval."""
@@ -855,16 +911,7 @@ async def chat(request: ChatRequest) -> ChatResponse:
         )
 
         # Return sources from context_chunks (what was actually used)
-        sources = [
-            {
-                "text": c["text"],
-                "score": c["score"],
-                "filename": c["filename"],
-                "document_id": c["document_id"],
-                "metadata": c.get("metadata", {}),
-            }
-            for c in context_chunks
-        ]
+        sources = [_source(c) for c in context_chunks]
 
         return ChatResponse(answer=answer, sources=sources, weak_matches=weak)
 
@@ -919,7 +966,9 @@ BRIEF_SECTIONS: list[tuple[str, str, str]] = [
 BRIEF_RULES = """\
 You write one section of a case brief for an MBA student, using only the excerpts you are given.
 - Write 2 to 4 bullets. Start each with "- ". Each is one or two sentences and ends with
-  (Source: filename).
+  the page it used, like this: (p. 29). If a bullet draws on two pages, cite both:
+  (pp. 36-37). Cite only pages shown in the excerpts' labels, never one you were not
+  given. If the excerpts' labels show no page, end with (Source: filename) instead.
 - Use only what the excerpts say. Never add outside knowledge, and never invent numbers,
   quotes, dates or company facts.
 - If the excerpts don't support this section, reply with exactly NOT_COVERED and nothing else.
@@ -958,6 +1007,33 @@ def _brief_bullets(reply: str) -> list[str]:
     return bullets[:4]
 
 
+# A page citation in a bullet: "(p. 29)", "(pp. 36-37)", "(Source: file, p. 29)".
+_PAGE_CITATION = re.compile(r"\((?:[^()]*?,\s*)?pp?\.\s*([\d\s,\-\u2013&and]+)\)", re.IGNORECASE)
+
+
+def _cited_pages(bullet: str) -> set[int]:
+    """Every page number a bullet cites; a range such as 36-37 counts each page in it."""
+    pages: set[int] = set()
+    for match in _PAGE_CITATION.finditer(bullet):
+        for part in re.findall(r"\d+\s*[-\u2013]\s*\d+|\d+", match.group(1)):
+            numbers = [int(n) for n in re.findall(r"\d+", part)]
+            if len(numbers) == 2 and numbers[0] <= numbers[1] <= numbers[0] + 50:
+                pages.update(range(numbers[0], numbers[1] + 1))
+            else:
+                pages.update(numbers)
+    return pages
+
+
+def _only_pages_given(bullets: list[str], excerpts: list[dict[str, Any]]) -> list[str]:
+    """The bullets that cite no page the model was not given.
+
+    A bullet citing a page that wasn't in its excerpts is dropped, so the brief never
+    sends the student to a page the text didn't come from.
+    """
+    given = {c["page"] for c in excerpts if c.get("page")}
+    return [b for b in bullets if _cited_pages(b) <= given]
+
+
 def _brief_section(
     document_id: str, query: str, instruction: str, settings: ChatSettings
 ) -> dict[str, Any]:
@@ -983,7 +1059,7 @@ def _brief_section(
         chat_model=settings.chat_model,
         system_prompt=_brief_system_prompt(settings.system_prompt),
     )
-    result["bullets"] = _brief_bullets(reply)
+    result["bullets"] = _only_pages_given(_brief_bullets(reply), excerpts)
     result["excerpts"] = excerpts if result["bullets"] else []
     return result
 
@@ -1014,16 +1090,7 @@ async def brief(request: BriefRequest) -> ChatResponse:
             for c in section["excerpts"]:
                 if c["id"] not in used or c["score"] > used[c["id"]]["score"]:
                     used[c["id"]] = c
-        sources = [
-            {
-                "text": c["text"],
-                "score": c["score"],
-                "filename": c["filename"],
-                "document_id": c["document_id"],
-                "metadata": c.get("metadata", {}),
-            }
-            for c in sorted(used.values(), key=lambda c: c["score"], reverse=True)
-        ]
+        sources = [_source(c) for c in sorted(used.values(), key=lambda c: -c["score"])]
         return ChatResponse(answer="\n".join(lines), sources=sources)
 
     except HTTPException:
@@ -1168,20 +1235,20 @@ async def _embed_and_store(
     records: list[dict[str, Any]] = []
     for structured_chunk, embedding in zip(structured_chunks, embeddings, strict=False):
         index = structured_chunk["chunk_index"]
+        metadata: dict[str, Any] = {
+            "text": structured_chunk["text"],
+            "document_id": document_id,
+            "filename": filename,
+            "chunk_index": index,
+            "total_chunks": total_chunks,
+            "uploaded_at": uploaded_at,
+            "is_first_chunk": index == 0,
+        }
+        page = structured_chunk.get("page")
+        if isinstance(page, int) and not isinstance(page, bool) and page >= 1:
+            metadata["page"] = page  # Files without pages (Word, text) have none.
         records.append(
-            {
-                "id": f"{document_id}_chunk_{index}",
-                "embedding": embedding,
-                "metadata": {
-                    "text": structured_chunk["text"],
-                    "document_id": document_id,
-                    "filename": filename,
-                    "chunk_index": index,
-                    "total_chunks": total_chunks,
-                    "uploaded_at": uploaded_at,
-                    "is_first_chunk": index == 0,
-                },
-            }
+            {"id": f"{document_id}_chunk_{index}", "embedding": embedding, "metadata": metadata}
         )
 
     store_chunks(records)
